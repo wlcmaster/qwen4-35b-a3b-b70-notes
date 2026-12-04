@@ -5,11 +5,12 @@ param(
   [int]$Np = 1,
   [string]$ExtraArgs = '',
   [int]$NPredict = 200,
-  [int]$Concurrent = 1
+  [int]$Concurrent = 1,
+  [string]$Model = 'D:\aimodels\gguf\qwen4-35b-a3b\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf'
 )
 $ErrorActionPreference = 'Continue'
 $exe   = 'D:\aimodels\llama-sycl-b12977\llama-server.exe'
-$model = 'D:\aimodels\gguf\qwen4-35b-a3b\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf'
+$model = $Model
 $dir   = 'D:\aimodels\test'
 $log   = Join-Path $dir "tput-$Port.log"
 

@@ -17,6 +17,7 @@
 | 吃满带宽 90% | **做不到**，见第 3 节：batch=1 要吃满 608 GB/s 需要 178 t/s，而卡在 63 |
 | 量化再高 | Q8（62 GB）能加载但每 token 激活翻倍，预估 8–12 t/s；BF16 112 GB 装不下 |
 | 换 XeStrata | **当前版本跑不了**：原生专家 kernel 按 Flash-Next 几何写死，启动即 `native experts: expert geometry is not whole blocks` |
+| 官方 Q4_K 更快吗 | **不，慢 10 倍**：llama-bench `tg64` **6.21 t/s**（IQ4_XS 71.47），`pp512` 695 vs 900；CPU-only 对照 8.02 vs 9.43 ⇒ SYCL 的 Q4_K 专家路径等价于 CPU 回退 |
 
 ## 1. 为什么选 UD-IQ4_XS
 
@@ -74,9 +75,37 @@ MTP 的坑值得单列：`--spec-type draft-mtp` **必须**同时给 `--spec-dra
 | `-np 4 -c 1048576`（每槽 262144） | 4 × 16.0 | **52.3** | 30,457 MiB |
 | `-ngl 34`（6 层放 CPU） | 26.1 | 26.1 | 22,488 MiB |
 
-结论：这张卡跑这个模型，**总 token 产出被锁在 52–63 t/s**，加槽位不增加总量（权重读取被摊薄，但每步的计算量成倍增长，GPU 本来就在 ~87% 的算力利用率上），把层丢给 CPU 直接腰斩。这不是调度问题，是算力/内核效率问题。
+结论：这张卡跑这个模型，**总 token 产出被锁在 52–63 t/s**，加槽位不增加总量（权重读取被摊薄，但每步的计算量成倍增加，GPU 本来就在 ~87% 的算力利用率上），把层丢给 CPU 直接腰斩。这不是调度问题，是算力/内核效率问题。
+
+### 2.2 官方 ggml-org Q4_K 对照：慢 10 倍（量化的锅，不是配置的锅）
+
+Unsloth 的 UD-IQ4_XS 专家张量是 IQ4_XS；官方 `ggml-org/Qwen4-35B-A3B-GGUF` 的 Q4_K 是另一种专家类型（3 片：10,948,032 + 27,989,660,224 + 4,897,230,240 B）。同参数、同上下文对比如下：
+
+| 模型 | llama-bench `pp512` | llama-bench `tg64` | server 512K decode |
+|---|---|---|---|
+| UD-IQ4_XS（专家 IQ4_XS） | **900.59** | **71.47** | 63.0 |
+| 官方 Q4_K（专家 Q4_K） | 695.28 | **6.21** | 6.1 |
+
+为了排除「放不下显存 / PLE 卸载」这两条解释，做了 2×2 隔离（ctx 8192、同一台机、同一 b12977）：
+
+| 模型 | `-ot per_layer_token_embd=CPU` | decode | VRAM |
+|---|---|---|---|
+| IQ4_XS | 有 | 63.41 | 20,599 MiB |
+| IQ4_XS | 无 | 63.04 | 20,592 MiB |
+| Q4_K | 有 | 6.04 | 21,645 MiB |
+| Q4_K | 无 | 6.01 | 21,677 MiB |
+
+`-ot` 在两边都没有可测差异 ⇒ 不是 PLE 放置问题；两者 VRAM 也只差 1 GB。再跑纯 CPU（`-ngl 0`）：
+
+| 模型 | `-ngl 0` decode | `-ngl 99` decode |
+|---|---|---|
+| IQ4_XS | 9.43 | 63.41 |
+| Q4_K | **8.02** | **6.04** |
+
+**Q4_K 在 GPU 上比在 CPU 上还慢**——这是关键证据：b12977 的 SYCL 后端没有能用的 Q4_K 专家 GEMM，实际走的是等效 CPU 回退路径（VRAM 里放着权重却没用上）。所以「换官方 Q4_K 提速」不成立，UD-IQ4_XS 就是这台机器上的正解。
 
 ## 3. 带宽账：为什么吃不满
+
 
 用自写的 `tools/gguf-active.mjs` 读 GGUF 张量表，按 8/256 专家估算每 token 实际读取量：
 
@@ -143,7 +172,25 @@ $env:STRATA_GGUF_PY = "$app\third_party\main\llama.cpp\gguf-py"
 
 所以「换引擎」不是换一个 provider 就能用的，要过这条校验得改引擎的 arena/kernel，不是配置能绕的。这一版（2026-10-24）跑不了。
 
-**一条可验证的线索**（尚未证实）：报错字面是 `not whole blocks`。UD-IQ4_XS 的专家 blob 由 gate/up（IQ4_XS，block 136 B）与 down（Q4_K，block 144 B）拼成，`1,703,936 % 136 = 128`、`1,703,936 % 144 = 128`——都不是任何一种 block 大小的整数倍。若校验就是「整块整除」，那么换一个**专家张量类型统一**的量化（例如 Q8_0 全统一）重造 pack 就可能过。这是下一步最有价值的判定实验：Q8_0 shard1 为 38,232,743,776 B，约 20 分钟可下完。当前结论只到「本量化 + 本引擎版本装不上」。
+**「整块整除」假设已被实验否证**：原先猜 `not whole blocks` 指的是 blob 长度不能整除量化 block（`1,703,936 % 136 = 128`、`% 144 = 128`）。于是专门拿官方 Q4_K（**专家张量类型统一**，gate/up/down 全是 Q4_K，每专家 blob = 3 × 589,824 = **1,769,472 B**）重造了 pack：
+
+```
+index.txt: 761 tensors, 263 served natively, 0 in extra.bin, arena 0.56 GiB
+conversions.json: 122 tensors converted (80 exact, 42 rounded; max |err| 0.00778)
+experts.bin: 40 layers, 16.88 GiB
+native_experts.txt: 每层 gu_type 12 (Q4_K) / d_type 12 (Q4_K)
+```
+
+启动仍是同一条报错，0.1 秒退出：
+
+```
+strata generate: native experts: expert geometry is not whole blocks
+```
+
+⇒ 与量化类型、整除性都无关，就是引擎的专家 arena 只接受 Flash-Next 几何（512 专家 / H=2560 / FF=640 / blob 1,382,400 B）。**结论：XeStrata 0.2.2-1 无论喂哪种 Qwen4 量化都跑不起来**，要等引擎侧支持（或做 Qwen4 专用 pack 格式）。
+
+另外 `--pack` 模式下还必须显式给 PLE 来源，否则报 `--ple-gguf is required; --no-ple explicitly enables a diagnostic ablation`（pack 不包含 20B engram 表，它留在 GGUF 里）。
+
 
 ## 5. 复现用到的工具
 
@@ -153,6 +200,7 @@ $env:STRATA_GGUF_PY = "$app\third_party\main\llama.cpp\gguf-py"
 |---|---|
 | `gguf-meta.mjs` | 读 GGUF 头：arch、层数、头数、原生上下文、量化类型 |
 | `gguf-active.mjs` | 读 GGUF 张量表，按角色（专家/attention/dense/embed/engram）统计字节，估算每 token 激活量 |
+| `gguf-names.mjs` | 列出张量名/类型/形状（`node gguf-names.mjs <shard> <regex>`），用于比对不同量化的专家类型 |
 | `strscan.mjs` | 分块扫描二进制文件里的字符串，打印命中上下文（用于确认引擎支持哪些 arch） |
 | `strata-probe.mjs` | 用 `strata.exe --serve` 的文本行协议（`VRAM` / `GEN` / `STOP` / `QUIT`）直接驱动引擎，绕开 Python server |
 

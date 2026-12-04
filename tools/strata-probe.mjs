@@ -1,11 +1,22 @@
-// Probe whether the XeStrata engine can serve a plain GGUF (no pack).
-// usage: node strata-probe.mjs <exe> <shard1> <shard2> [maxContext] [extra args...]
+// Probe whether the XeStrata engine can serve a GGUF or a built pack.
+// usage (native gguf): node strata-probe.mjs <exe> <shard1> <shard2> [maxContext] [extra args...]
+// usage (pack):        node strata-probe.mjs --pack <exe> <packDir> [maxContext] [extra args...]
 import { spawn } from 'node:child_process'
 
-const [exe, s1, s2, ctxArg, ...extra] = process.argv.slice(2)
+const packMode = process.argv[2] === '--pack'
+let exe, s1, s2, ctxArg, extra
+if (packMode) {
+  exe = process.argv[3]; s1 = null; s2 = null
+  const packDir = process.argv[4]
+  ctxArg = process.argv[5]
+  extra = ['--pack', packDir, ...process.argv.slice(6)]
+} else {
+  ;[exe, s1, s2, ctxArg, ...extra] = process.argv.slice(2)
+}
 const ctx = ctxArg || '8192'
-const args = ['--serve', '--native', s1]
-if (s2) args.push('--ple-gguf', s2)
+const args = ['--serve']
+if (!packMode && s1) args.push('--native', s1)
+if (!packMode && s2) args.push('--ple-gguf', s2)
 args.push('--max-context', ctx, '--kv', 'q4_0', ...extra)
 
 console.log('[probe] ' + exe + ' ' + args.join(' '))
