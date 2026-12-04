@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B on Intel Arc Pro B70 32 GB — 实测与引擎适配笔记
 
 > 机器：Intel Arc Pro B70 32 GB（驱动 32.0.101.8976）+ i5-13600KF（6P+8E，仅 AVX2）+ 64 GB DDR4-3200 + Windows 11 专业工作站
-> 引擎：llama.cpp SYCL `b12977`（`version: 1.1.1-dev, commit 1579b0254, Clang 22.1.8`）
+> 引擎：llama.cpp **Vulkan** `b12987`（`llama-b12987-bin-win-vulkan-x64.zip`，38,600,609 B）；对照组为 SYCL `b12977`（`1.1.1-dev, commit 1579b0254, Clang 22.1.8`）
 > 模型：`unsloth/Qwen4-35B-A3B-GGUF` UD-IQ4_XS（20.5 GB 权重 + 11.5 GB engram）+ `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`
 > 数据获取日期：2026-12-04 / 2026-12-05。所有数字都是本机实测，命令与原始报错附在文内。
 
@@ -9,15 +9,16 @@
 
 | 结论 | 数据 |
 |---|---|
-| 能用吗 | 能。1M 上下文 + 4-bit KV 可加载，decode **58.5 t/s**、prefill **540.6 t/s** |
-| 512K 更快吗 | 是，**63.0 t/s**（ub512）；1M 的代价约 −7% |
-| 还能再快吗 | **llama.cpp 侧到顶了**：GPU compute 85–90% 而 DRAM 只有 32%，瓶颈是小专家 GEMM 的 kernel 开销，不是带宽 |
+| 能用吗 | 能。1M 上下文 + 4-bit KV 可加载，**Vulkan 后端 decode 71.6 t/s、prefill 2,246 t/s**（SYCL 只有 58.5 / 541） |
+| 换后端值不值 | **值**。同一个 b12987、同一份权重，Vulkan 比 SYCL：prefill **4.2×**、decode **+22%**，显存还少 1.6 GiB |
+| 512K 更快吗 | 是，Vulkan ub2048 下 **74.0 t/s** decode、2,180 t/s prefill |
+| 还能再快吗 | 就 llama.cpp 而言，换到 Vulkan 后已接近它的天花板：DRAM 34%（3.07 GB × 71.6），瓶颈仍是 40 层 × 240 个小专家 GEMM |
 | MTP 加速 | **反向**。装上 2.0 GB draft head 后 47.5 t/s（比不投机慢 24%），且与 1M 显存不可共存 |
 | 双并发 | **反向**。`-np 2` 单流 21 t/s、合计 35.7；`-np 4` 单流 16 t/s、合计 52.3（都低于单流 63） |
-| 吃满带宽 90% | **做不到**，见第 3 节：batch=1 要吃满 608 GB/s 需要 178 t/s，而卡在 63 |
+| 吃满带宽 90% | **做不到**，见第 3 节：batch=1 要吃满 608 GB/s 需要 178 t/s，而卡在 71.6 |
 | 量化再高 | Q8（62 GB）能加载但每 token 激活翻倍，预估 8–12 t/s；BF16 112 GB 装不下 |
-| 换 XeStrata | **当前版本跑不了**：原生专家 kernel 按 Flash-Next 几何写死，启动即 `native experts: expert geometry is not whole blocks` |
-| 官方 Q4_K 更快吗 | **不，慢 10 倍**：llama-bench `tg64` **6.21 t/s**（IQ4_XS 71.47），`pp512` 695 vs 900；CPU-only 对照 8.02 vs 9.43 ⇒ SYCL 的 Q4_K 专家路径等价于 CPU 回退 |
+| 换 XeStrata | **当前版本跑不了**：原生专家 kernel 按 Flash-Next 几何写死，启动即 `native experts: expert geometry is not whole blocks`；0.2.20 也一样（第 4.1 节） |
+| 官方 Q4_K 更快吗 | SYCL 上**慢 10 倍**（6.21 t/s，等效 CPU 回退）；**Vulkan 上恢复正常：71.31 t/s**，仍低于 IQ4_XS 的 75.39 |
 
 ## 1. 为什么选 UD-IQ4_XS
 
@@ -102,7 +103,43 @@ Unsloth 的 UD-IQ4_XS 专家张量是 IQ4_XS；官方 `ggml-org/Qwen4-35B-A3B-GG
 | IQ4_XS | 9.43 | 63.41 |
 | Q4_K | **8.02** | **6.04** |
 
-**Q4_K 在 GPU 上比在 CPU 上还慢**——这是关键证据：b12977 的 SYCL 后端没有能用的 Q4_K 专家 GEMM，实际走的是等效 CPU 回退路径（VRAM 里放着权重却没用上）。所以「换官方 Q4_K 提速」不成立，UD-IQ4_XS 就是这台机器上的正解。
+**Q4_K 在 GPU 上比在 CPU 上还慢**——这是关键证据：b12977 的 SYCL 后端没有能用的 Q4_K 专家 GEMM，实际走的是等效 CPU 回退路径（VRAM 里放着权重却没用上）。所以「换官方 Q4_K 提速」在 SYCL 上不成立，UD-IQ4_XS 就是这台机器上的正解（**但在 Vulkan 上 Q4_K 是正常的，见 2.3**）。
+
+### 2.3 换后端才是真正的提速：Vulkan vs SYCL（同一份 b12987）
+
+先说明来源：这不是「换模型/换参数」，而是同一个 `b12987` 构建的**另一个后端**（`llama-b12987-bin-win-vulkan-x64.zip`，38,600,609 B，14 路分块从 GitHub 拉下来）。Vulkan 后端认出这张卡：
+
+```
+ggml_vulkan: 0 = Intel(R) Arc(TM) Pro B70 Graphics (Intel Corporation) | uma: 0 | rebar: 1 | fp16: 1 | bf16: 0 | warp size: 32 | shared memory: 49152 | int dot: 1 | matrix cores: KHR_coopmat
+```
+
+同机、同权重（UD-IQ4_XS）、同 `-ngl 99 -fa on -ctk q4_0 -ctv q4_0 --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU`、不带 MTP：
+
+| 后端 | 上下文 | ub | 显存 dedicated | prefill（819 tok） | prefill（2,889 tok） | decode（短） | decode（2,889 深度） |
+|---|---|---|---|---|---|---|---|
+| SYCL b12977 | 1M | 512 | 31,420 MiB | 540.6 | — | 58.5 | — |
+| **Vulkan b12987** | **1M** | **512** | **29,784 MiB** | **1,986** | 1,370.7 | **71.5** | 65.9 |
+| **Vulkan b12987** | **1M** | **1024** | 31,640 MiB | **2,246.5** | **2,493.1** | **71.6** | **67.3** |
+| Vulkan b12987 | 512K | 2048 | 27,829 MiB | 2,180.5 | 2,429.0 | 74.0 | 69.4 |
+
+`llama-bench`（默认浅上下文）对照，同一份权重、同一次构建：
+
+| 后端 | 模型 | pp512 | tg64 |
+|---|---|---|---|
+| SYCL | UD-IQ4_XS | 900.59 | 71.47 |
+| **Vulkan** | UD-IQ4_XS | **2,018.43** | **75.39** |
+| SYCL | 官方 Q4_K | 695.28 | **6.21** |
+| **Vulkan** | 官方 Q4_K | **1,888.20** | **71.31** |
+
+三条结论：
+
+1. **prefill 快 3.7–4.6 倍**（821 tok 时 1,986 vs 540；2,889 tok 时 2,493 vs 541 量级），长提示阅读的体感差距最大。
+2. **decode 快 22%**（71.6 vs 58.5），而且是**在显存少用 1.6 GiB 的前提下**（29,784 vs 31,420 MiB，ub512）。
+3. **SYCL 缺失的 Q4_K 专家路径在 Vulkan 上是好的**（71.31 vs 6.21），所以「官方 Q4_K 慢 10 倍」是后端 bug 的性质，不是模型或量化的问题。
+
+为什么 SYCL 预填这么慢，本文不猜内部原因（没有源码级证据）；能确定的是：同一构建、同一份权重、同一组参数，只换后端，prefill 差 4 倍，所以这不是模型/配置问题。
+
+Vulkan 侧的坑：`bf16: 0`（驱动不报 bf16 支持），但 Qwen4 的 `hc_*` 等张量是 BF16，Vulkan 后端会走软件路径，实测不影响正确性（中文问答与 reasoning_content 都正常）。另外 Vulkan 建图/加载比 SYCL 快（load 12.1s vs 20.1s，mmap 热缓存）。
 
 ## 3. 带宽账：为什么吃不满
 
@@ -133,7 +170,7 @@ GPU 算力几乎跑满而 DRAM 只用三成 ⇒ 瓶颈在 **40 层 × 240 次小
 
 而 batch=1 已经是带宽利用率最高的工况：并发或合批会摊薄每 token 的权重读取，反而让字节/秒下降（实测 4 并发合计只有 52.3 t/s，折算约 52.3 × 3.07 / 4 ≈ 40 GB/s）。换句话说，**「90% 带宽」和「单条对话更快」在这个模型上是互斥的目标**：带宽只在权重读取次数最多的 batch=1 时最高，而那时算力已经先饱和了。
 
-结论：在 llama.cpp b12977 上，这条路的物理上限是 **63 t/s（512K）/ 58.5 t/s（1M）**。想再上一个台阶，只能改内核——这正是下一节 XeStrata 的动机。
+结论：在 llama.cpp b12977 的 **SYCL** 后端上，这条路的物理上限是 **63 t/s（512K）/ 58.5 t/s（1M）**；换到 **Vulkan** 后是 **74.0 / 71.6 t/s**（见 2.3）。折算带宽：71.6 × 3.07 GB ≈ **220 GB/s ≈ 608 的 36%**——比 SYCL 的 32% 高，但离 90% 仍差 2.5 倍。想再上一个台阶只能改内核：XeStrata 是这条思路的下一个候选（第 4 节，结论是暂时不行）。
 
 ## 4. XeStrata 换引擎尝试（未成功，含证据）
 
@@ -190,6 +227,20 @@ strata generate: native experts: expert geometry is not whole blocks
 ⇒ 与量化类型、整除性都无关，就是引擎的专家 arena 只接受 Flash-Next 几何（512 专家 / H=2560 / FF=640 / blob 1,382,400 B）。**结论：XeStrata 0.2.2-1 无论喂哪种 Qwen4 量化都跑不起来**，要等引擎侧支持（或做 Qwen4 专用 pack 格式）。
 
 另外 `--pack` 模式下还必须显式给 PLE 来源，否则报 `--ple-gguf is required; --no-ple explicitly enables a diagnostic ablation`（pack 不包含 20B engram 表，它留在 GGUF 里）。
+
+### 4.1 为什么「参考 Qwen3.6-35B-A3B」也不行，以及 0.2.20 为什么同样不行
+
+一个自然的想法：XeStrata 明确支持 Qwen3.6-35B-A3B（同为 35B-A3B、256 专家），照着它的走法喂 Qwen4 不就行了？查了源码，答案是不行，而且原因很具体。
+
+- XeStrata `xe0.2.20-1`（2026-11-25 发布，比本机的 0.2.2-1 新一个月）的 `setup.py` 里，**Qwen3.6-35B-A3B 属于 `PLAIN_FAMILIES`**：`"qwen36": {..., "max_context": 262144, "plain": True, "kv_bytes": 23244, "profile": "expert-profile-qwen36.bin", ...}`。
+- 同文件第 1462 行的注释把机制写死了：*「The models the engine runs other than Qwen3.8-Flash-Next (src/core/plain_model.cpp: `xestrata-engine --native` with another architecture): one GGUF file each … **no pack and no PLE table**」*——这些模型是**直接读 GGUF** 的，不需要 pack，也不吃 engram。
+- 也就是说 Qwen3.6 能用，是因为它走的是 **plain 引擎**（`qwen35moe` 架构）；而 **Qwen4 的架构是 `qwen4exp`，正是 Qwen3.8-Flash-Next 自己的架构**，所以它必然被路由到 Flash-Next 引擎 → 一定要 pack → 专家 arena 的几何被 artifact 写死。
+- 证据：`xe0.2.20-1` 的 `src/core/plain_model.cpp`（335,651 B / 6,128 行）里搜 `qwen4` **零命中**；它处理的 `ModelArch` 只有 `Qwen35Moe` / `Qwen3Moe` / `Qwen35` / `Glm5Next` / `SenseNovaLoop` / `Plamo3`。
+- 新版内核几何也没放宽：`include/strata/core/expert_source.hpp` 原文 *「THE KERNEL'S GEOMETRY IS FIXED BY THE ARTIFACT (H = 2560, FF = 640, BLOB = 1,382,400)」*；`tools/pack_layer.py` 在 `xe0.2.20-1` 里常量一字未改（`H, FF, NE = 2560, 640, 512`、`assert BLOB_BYTES == 1_382_400`）；`docs/MODELS.md` 的支持列表里也没有 Qwen4。
+
+⇒ **升级到 0.2.20 也不会解决 Qwen4**：plain 引擎不认 `qwen4exp`，Flash-Next 引擎的几何按 Flash-Next 写死。想让 Qwen4 跑在 XeStrata 上，必须等上游加一种新的专家几何（或提供 Qwen4 的专用 pack 格式）——这不是用户侧能配置出来的。
+
+> 线索（**未验证，不作结论**）：上游 issue [MistVVK/XeStrata#92](https://github.com/MistVVK/XeStrata/issues/92) 有用户声称在 B70 + Ubuntu 26.04 上用「Strata SYCL, engine 0.1.73」跑通了 Qwen4-35B-A3B Q4_K_M + MTP（245K/249K prompt、262,144 上下文、INT8 KV），并说「MTP sidecar 的 routed experts 必须转成 Q2_0 S2」。该 issue 0 回应、无 MTP-off 对照，文风像自动生成；且 0.1.73 早于我们实测失败的 0.2.2，与我们读到的源码几何约束冲突，因此只能当线索。
 
 
 ## 5. 复现用到的工具
