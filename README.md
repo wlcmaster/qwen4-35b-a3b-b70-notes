@@ -19,6 +19,7 @@
 | 量化再高 | Q8（62 GB）能加载但每 token 激活翻倍，预估 8–12 t/s；BF16 112 GB 装不下 |
 | 换 XeStrata | **当前版本跑不了**：原生专家 kernel 按 Flash-Next 几何写死，启动即 `native experts: expert geometry is not whole blocks`；0.2.20 也一样（第 4.1 节） |
 | 官方 Q4_K 更快吗 | SYCL 上**慢 10 倍**（6.21 t/s，等效 CPU 回退）；**Vulkan 上恢复正常：71.31 t/s**，仍低于 IQ4_XS 的 75.39 |
+| 1M 下能更快吗 | **能**。设 `GGML_VK_SUBALLOCATION_BLOCK_SIZE=1048576` 后 1M 的 prefill 从 1,154 → **2,222 t/s（+93%）**、decode 61.6 → 63.4，代价 +1.5 GiB 显存（第 2.5 节） |
 
 ## 1. 为什么选 UD-IQ4_XS
 
@@ -190,6 +191,45 @@ ninja llama-server llama-bench      # 547 步，全量约 12 分钟（含编译 
 **补丁确实生效**，不是「打了没编进去」：临时在融合分支里加了 `GGML_VK_TRACE_FUSION` 打印（`ggml-vulkan.cpp`，pattern 命中即打印节点号），单张计算图命中约 43 次（`node=78,152,263,...,5427,5482`），说明 `sigmoid -> scale` 子图被正确识别并融合。
 
 但收益只有 decode **63.2 → 63.65 t/s（+0.7%）**，prefill 在噪声内。原因与 3 节一致：融合省掉的是 elementwise 的 kernel launch，而 decode 的时间几乎全花在 40 层 × 240 个专家 GEMM 上。**自编译这条路对「生成速度飞跃」没有贡献**；想复现可以直接用 `D:\aimodels\build\b12987-vk-{stock,fused}\bin\llama-server.exe`（需同目录的 3 个运行库 DLL）。
+
+### 2.5 1M 上下文下 prefill 腰斩的真相：Vulkan 分配器的子分配粒度（+93%）
+
+**症状**：同一个二进制、同一份权重、同样的 `-ub 1024`，1M 上下文下 prefill 只有 **1,154 t/s**，换成 512K 立刻变成 **2,138 t/s**。一开始被误判成「1M 的 KV 太大拖慢 prefill」。
+
+**先排掉的东西**（都不解释这个差距）：
+
+| 变量 | 结果 |
+|---|---|
+| `-fa on` / `off` | 1,091–1,177 t/s，无差别 |
+| `-ub` 256 / 512 / 640 / 768 / 1024 | 1M 下越大越好，1024 已是上限（1536/2048 会 `Requested buffer size exceeds device buffer size limit`） |
+| `-b 4096` / `8192` | 无差别 |
+| `GGML_VK_MAX_NODES_PER_SUBMIT=8/32` | 57.3 / 60.5 t/s（都更差） |
+| `GGML_VK_FORCE_MMVQ` | 53.2–56.8（更差） |
+| `GGML_VK_DISABLE_GDN_CHUNKED` / `FORCE_FA_FLIP` / `DISABLE_MULTI_ADD` / `FORCE_XE_FA` / `FA_SPARSE_DISABLE` / `FORCE_STREAM_K` / `DISABLE_GRAPH_OPTIMIZE` / `DISABLE_DESCRIPTOR_REUSE` | 59.5–62.6，全在噪声内 |
+| 把专家层丢回 CPU（`-ot "blk.(0-3)…exps=CPU"`） | 52.1（更差）；10 层 41.7（更差）⇒ 不是显存不够 |
+
+**真正的原因与修法**：显式设置 Vulkan 后端的子分配块大小。
+
+```powershell
+$env:GGML_VK_SUBALLOCATION_BLOCK_SIZE = '1048576'   # 1 MiB，任何进程级环境变量都行
+```
+
+1M / ub 1024 / 1,861 token 提示 / 256 token 生成 / 两轮：
+
+| 配置 | prefill | decode | 显存 |
+|---|---|---|---|
+| 默认（未设该变量） | 1,151 / 1,184 | 61.6 / 61.3 | 29,528 MiB |
+| **SUBALLOC = 1 MiB** | **2,222 / 2,291** | **63.4 / 63.2** | 31,024 MiB |
+| SUBALLOC = 512 KiB | 2,203 / 2,232 | 63.8 / 63.4 | 31,024 MiB |
+| SUBALLOC = 256 KiB | 2,148 / 2,226 | 63.8 / 63.4 | 31,025 MiB |
+| SUBALLOC = 4 MiB | 2,174 / 2,208 | 63.0 / 63.0 | 31,382 MiB |
+| SUBALLOC = 2 MiB | **加载失败** `Device memory allocation of size 4403365120 failed … Requested buffer size exceeds device buffer size limit` | — | — |
+
+⇒ **prefill +93%、decode +3.5%**，代价是显存多占 1.5 GiB（1M 下只剩约 1.7 GiB 余量，别同时开别的吃显存的应用）。2 MiB 会撞上设备的单次分配上限（那个 4.4 GB 的 compute buffer），所以别用 2 MiB。
+
+**为什么**：默认块大小下，靠近 32 GB 显存上限时 Vulkan 分配器对 `compute pp buffers` 的放置走的是慢路径（推测是退到 host-visible/共享内存，实测该档显存占用反而更少 1.5 GiB）。显式给块大小后，四舍五入后的专用分配把 buffer 放回本地显存，prefill 立刻恢复。**这是推断，不是源码确认**；但表格里的因果足够清楚：唯一变量就是这个环境变量，重复两轮稳定。
+
+**顺带纠正**：`1M 上下文 = prefill 必然腰斩` 的说法不成立——那是本机默认分配器的问题，不是 Qwen4 或 1M 的固有代价。
 
 ## 3. 带宽账：为什么吃不满
 
