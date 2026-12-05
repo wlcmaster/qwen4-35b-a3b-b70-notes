@@ -141,6 +141,56 @@ ggml_vulkan: 0 = Intel(R) Arc(TM) Pro B70 Graphics (Intel Corporation) | uma: 0 
 
 Vulkan 侧的坑：`bf16: 0`（驱动不报 bf16 支持），但 Qwen4 的 `hc_*` 等张量是 BF16，Vulkan 后端会走软件路径，实测不影响正确性（中文问答与 reasoning_content 都正常）。另外 Vulkan 建图/加载比 SYCL 快（load 12.1s vs 20.1s，mmap 热缓存）。
 
+### 2.4 自己编译并打上游融合 PR：能编、能跑，但只值 +0.7%
+
+「换后端」之外唯一还有理论上限空间的路，是把上游还在 open 状态、专门给 qwen4exp 写的融合 PR 打进来自己编译。结论先说：**融合确实生效了，但收益在噪声边缘。**
+
+素材：base = `b12987` 源码（`codeload` tar.gz，40,289,572 B）；补丁 = `pr33710.diff`（10,464 B，`vulkan : fuse qwen4exp's SIGMOID -> SCALE -> hc_post chain again`）。另一个候选 `pr33682.diff` 只改 `ggml/src/ggml-cuda/*`，对 Vulkan 无用，没有采用。
+
+本机没有 MSVC/VS、没有 Vulkan SDK、没有 cmake，所以整条链子是现搭的：
+
+| 组件 | 用的是 | 说明 |
+|---|---|---|
+| 编译器 | `llvm-mingw-20261202-msvcrt-x86_64`（Clang 23.1.7，target `x86_64-w64-windows-gnu`） | 173,023,932 B；产物需带 `libc++.dll` / `libomp.dll` / `libunwind.dll` |
+| cmake / ninja | Espressif 自带的 3.30.2 / 1.12.1 | 本机唯一现成的 |
+| glslc | 从官方 Vulkan SDK 安装包里用 7-Zip 抽出 | `vulkan-sdk.exe` 303,066,832 B；`/S` 静默安装**挂死 1,219.6 s**（exit -1），7-Zip 解开 111 文件，但**只解出 `Bin/`**：`glslc.exe` 5,297,080 B（shaderc v2026.4） |
+| Vulkan 头文件 | `KhronosGroup/Vulkan-Headers` 的 `include/vulkan` | codeload tar.gz 3.3 MB |
+| `vulkan-1.lib` | `llvm-dlltool` 从 `C:\Windows\System32\vulkan-1.dll` 的 **265 个导出**生成 | 65,782 B；用 `vkEnumerateInstanceVersion` 冒烟验证 → `vulkan 1.4.350` |
+| `SPIRV-Headers` | 自写 `SPIRV-HeadersConfig.cmake` 指向 `SPIRV-Headers-main/include` | `ggml-vulkan/CMakeLists.txt:14` 是 `find_package(SPIRV-Headers CONFIG REQUIRED)`，缺了 configure 直接失败 |
+
+其中几个必须记下来的坑：
+
+```powershell
+# 1) cpp-httplib 在 MinGW 下编不过：CREATEFILE2_EXTENDED_PARAMETERS / CreateFile2 未声明
+#    所有编译单元加 -D_WIN32_WINNT=0x0A00（mingw 头文件按这个宏决定是否声明 Win8+ API）
+# 2) 嵌套 shader 生成器（ExternalProject）拿不到 CMAKE_MAKE_PROGRAM 与编译器
+#    需要把 CC/CXX 与 ninja 目录放进环境再跑 ninja
+# 3) ggml-vulkan 的 shader 生成器只认 glslc，glslang.exe 顶不了
+```
+
+构建与产物（`D:\aimodels\build\`）：
+
+```powershell
+cmake -S llama.cpp-b12987 -B b12987-vk-fused -G Ninja `
+  -DCMAKE_C_COMPILER=...\clang.exe -DCMAKE_CXX_COMPILER=...\clang++.exe `
+  "-DCMAKE_C_FLAGS=-D_WIN32_WINNT=0x0A00" "-DCMAKE_CXX_FLAGS=-D_WIN32_WINNT=0x0A00" `
+  -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DGGML_CCACHE=OFF `
+  "-DSPIRV-Headers_DIR=D:/aimodels/build/spirv-headers/lib/cmake/SPIRV-Headers"
+ninja llama-server llama-bench      # 547 步，全量约 12 分钟（含编译 ~230 个 .comp 着色器）
+```
+
+同一套 `scripts/ab-bench.ps1`（1M 上下文 / ub 1024 / 1,861 token 提示 / 生成 256 token / 每构建跑两轮）下的三方对照：
+
+| 构建 | prefill 轮1 / 轮2 | decode 轮1 / 轮2 |
+|---|---|---|
+| 官方 MSVC `b12987` | 2,120.7 / 2,176.5 | 63.0 / 62.6 |
+| 本机 Clang `b12987`（未打补丁） | 2,117.3 / 2,160.3 | 63.4 / 63.1 |
+| 本机 Clang `b12987` + **pr33710** | 2,091.2 / 2,196.4 | **63.6 / 63.7** |
+
+**补丁确实生效**，不是「打了没编进去」：临时在融合分支里加了 `GGML_VK_TRACE_FUSION` 打印（`ggml-vulkan.cpp`，pattern 命中即打印节点号），单张计算图命中约 43 次（`node=78,152,263,...,5427,5482`），说明 `sigmoid -> scale` 子图被正确识别并融合。
+
+但收益只有 decode **63.2 → 63.65 t/s（+0.7%）**，prefill 在噪声内。原因与 3 节一致：融合省掉的是 elementwise 的 kernel launch，而 decode 的时间几乎全花在 40 层 × 240 个专家 GEMM 上。**自编译这条路对「生成速度飞跃」没有贡献**；想复现可以直接用 `D:\aimodels\build\b12987-vk-{stock,fused}\bin\llama-server.exe`（需同目录的 3 个运行库 DLL）。
+
 ## 3. 带宽账：为什么吃不满
 
 
